@@ -1652,6 +1652,7 @@ def main():
     app.wm_skip_ppt_type_var.set(False)
     app.wm_color_var.set("#2A7FFF")
     app.wm_copy_guard_enabled_var.set(True)
+    app.wm_complex_mode_var.set(True)
     app.wm_copy_guard_strength_var.set("强力")
     app.wm_adaptive_page_size_var.set(True)
     mod._safe_named_widget_set(app, "slider_size", 72)
@@ -1668,6 +1669,7 @@ def main():
     app.wm_skip_ppt_type_var.set(True)
     app.wm_color_var.set("#C0C0C0")
     app.wm_copy_guard_enabled_var.set(False)
+    app.wm_complex_mode_var.set(False)
     app.wm_copy_guard_strength_var.set("轻度")
     app.wm_adaptive_page_size_var.set(False)
     mod._safe_named_widget_set(app, "slider_size", 20)
@@ -1686,6 +1688,8 @@ def main():
         and app.wm_skip_ppt_type_var.get() is False
         and app.wm_color_var.get() == "#2A7FFF"
         and app.wm_copy_guard_enabled_var.get() is True
+        and app.wm_complex_mode_var.get() is True
+        and mod._get_watermark_settings(app).get("convert_pdf") is True
         and app.wm_copy_guard_strength_var.get() == "强力"
         and app.wm_adaptive_page_size_var.get() is True
         and abs(float(app.slider_size.get()) - saved_slider_size) < 0.01,
@@ -1696,6 +1700,7 @@ def main():
             "saved_slider_size": saved_slider_size,
         },
     )
+    app.wm_complex_mode_var.set(False)
 
     wm_preview_frame = getattr(app, "_fx_wm_color_preview_frame", None)
     wm_text_widget = getattr(app, "wm_text", None)
@@ -1857,6 +1862,25 @@ def main():
             "value": str(wm_range_random_radio.cget("value")) if wm_range_random_radio is not None else None,
             "label": random_range_label,
             "range": app.wm_range_var.get(),
+        },
+    )
+    complex_switch = getattr(app, "wm_complex_mode_switch", None)
+    record(
+        "watermark_complex_mode_next_to_first_random_range",
+        complex_switch is not None
+        and wm_range_random_radio is not None
+        and complex_switch.master == wm_range_random_radio.master
+        and complex_switch.winfo_manager() == "pack"
+        and wm_range_random_radio.pack_info().get("side") == "left"
+        and complex_switch.pack_info().get("side") == "left"
+        and complex_switch.master.winfo_children().index(wm_range_random_radio)
+            < complex_switch.master.winfo_children().index(complex_switch)
+        and complex_switch.master is not getattr(app, "_fx_wm_copy_guard_frame", None),
+        {
+            "radio_side": wm_range_random_radio.pack_info().get("side") if wm_range_random_radio is not None else None,
+            "switch_side": complex_switch.pack_info().get("side") if complex_switch is not None else None,
+            "same_row_parent": complex_switch.master == wm_range_random_radio.master
+            if complex_switch is not None and wm_range_random_radio is not None else False,
         },
     )
 
@@ -3846,6 +3870,15 @@ def main():
 
     copy_guard_pdf_noise = copy_guard_noise_lines_module("strong", 0, "pdf-noise-probe", allow_unicode=True)
     copy_guard_word_noise = copy_guard_noise_lines_module("strong", 0, "word-noise-probe", allow_unicode=True)
+    custom_guard_noise = copy_guard_noise_lines_module(
+        "standard", 0, "custom-probe", allow_unicode=True, watermark_text="专属水印 ABC"
+    )
+    record(
+        "copy_guard_intermittently_contains_entered_watermark",
+        any("专属水印 ABC" in line for line in custom_guard_noise)
+        and any("专属水印 ABC" not in line for line in custom_guard_noise),
+        custom_guard_noise[:3],
+    )
     record(
         "copy_guard_mixed_noise_character_families",
         all(line.startswith(COPY_GUARD_TEXT_PREFIX_MODULE) for line in copy_guard_pdf_noise + copy_guard_word_noise)
@@ -3866,6 +3899,59 @@ def main():
     )
 
     copy_guard_src = root / "copy_guard_source.pdf"
+    complex_source = root / "complex_watermark_source.pdf"
+    complex_canvas = canvas.Canvas(str(complex_source))
+    for complex_page in range(3):
+        complex_canvas.drawString(100, 700, f"ORIGINAL PAGE {complex_page + 1}")
+        complex_canvas.showPage()
+    complex_canvas.save()
+    complex_output = root / "complex_watermark_output.pdf"
+    import fitz as fitz_complex
+    complex_status = mod.add_watermark_to_pdf(
+        str(complex_source), str(complex_output),
+        mod.create_watermark_packet("COMPLEX MARK", "Helvetica", 40, 0.3, 30),
+        page_range="all", check_text="COMPLEX MARK", complex_mode=True,
+        watermark_spec={"content": "COMPLEX MARK", "font_name": "Helvetica",
+                        "font_size": 40, "opacity": 0.3, "angle": 30},
+    )
+    if complex_status == "SUCCESS":
+        with fitz_complex.open(str(complex_output)) as complex_document:
+            complex_texts = [page.get_text() for page in complex_document]
+            complex_images = [len(page.get_images(full=True)) for page in complex_document]
+    else:
+        complex_texts, complex_images = [], []
+    record(
+        "pdf_complex_watermark_text_image_and_one_fused_page",
+        complex_status == "SUCCESS"
+        and len(complex_texts) == 3
+        and "COMPLEX MARK" in complex_texts[0]
+        and "COMPLEX MARK" not in complex_texts[1]
+        and "ORIGINAL PAGE 2" in complex_texts[1]
+        and complex_images[1] >= 1
+        and "ORIGINAL PAGE 3" not in complex_texts[2]
+        and complex_images[2] >= 1,
+        {"status": complex_status, "texts": complex_texts, "images": complex_images},
+    )
+    complex_guard_output = root / "complex_watermark_with_guard.pdf"
+    complex_guard_status = mod.add_watermark_to_pdf(
+        str(complex_source), str(complex_guard_output),
+        mod.create_watermark_packet("COMPLEX MARK", "Helvetica", 40, 0.3, 30),
+        page_range="first", check_text="COMPLEX MARK", complex_mode=True,
+        copy_guard=True, copy_guard_strength="standard",
+        watermark_spec={"content": "COMPLEX MARK", "font_name": "Helvetica",
+                        "font_size": 40, "opacity": 0.3, "angle": 30},
+    )
+    complex_guard_text = (
+        PdfReader(str(complex_guard_output)).pages[0].extract_text() or ""
+        if complex_guard_status == "SUCCESS" else ""
+    )
+    record(
+        "pdf_complex_fused_page_preserves_invisible_guard",
+        complex_guard_status == "SUCCESS"
+        and COPY_GUARD_TEXT_PREFIX_MODULE in complex_guard_text
+        and "COMPLEX MARK" in complex_guard_text,
+        {"status": complex_guard_status, "extracted": complex_guard_text[:140]},
+    )
     copy_guard_source_pdf = canvas.Canvas(str(copy_guard_src))
     for copy_guard_line_index in range(12):
         copy_guard_source_pdf.drawString(
@@ -4009,10 +4095,15 @@ def main():
     )
     copy_guard_upgrade_reader = PdfReader(str(copy_guard_upgrade_out))
     copy_guard_upgrade_text = "\n".join(page.extract_text() or "" for page in copy_guard_upgrade_reader.pages)
+    copy_guard_upgrade_visible = "\n".join(
+        line for line in copy_guard_upgrade_text.splitlines()
+        if not line.startswith(COPY_GUARD_TEXT_PREFIX_MODULE)
+    )
     record(
         "pdf_copy_guard_upgrades_existing_watermark_without_duplicate_visible_text",
         copy_guard_upgrade_status == "SUCCESS"
-        and copy_guard_upgrade_text.count("CONFIDENTIAL") == 1
+        and copy_guard_upgrade_visible.count("CONFIDENTIAL") == 1
+        and copy_guard_upgrade_text.count("CONFIDENTIAL") > 1
         and len(copy_guard_upgrade_text) > len(watermark_text) + 200
         and copy_guard_upgrade_reader.metadata.get(COPY_GUARD_METADATA_KEY_MODULE) == COPY_GUARD_METADATA_VALUE_MODULE,
         {

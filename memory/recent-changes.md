@@ -1,10 +1,14 @@
 # 最近变更
 
-## 2026-11-21 旧 DOC 轻量兜底与坏容器预检 | watermark
-- 文件：`Fengxi_Toolbox.py`, `tools/fx_watermark_core.py`, `full_debug_test.py`, `memory/categories/watermark-and-remove.md`
-- 说明：旧 `.doc` 常规转 PDF 限为一次 60 秒尝试；失败后直接以 Word 文本恢复模式加水印文字/末尾水印页，再限时 60 秒，失败即复制源文件，不再走第三次重试。预检非法 OLE/缺少 WordDocument 流的容器，避免启动 Word 卡住。archive 中两份 nachos 文件结构无效，另外五份有效 DOC 含 24–43 个嵌入对象；仅检查结构，没有更改原件。
-- 验证：`python -m py_compile ...`、`python smoke_test.py` 17/17、`python full_debug_test.py` 301/301。
-- 实际文件：`04无机化学期中试卷.doc` 隔离副本用文本恢复完成水印文字和末尾水印页，约 9 秒成功；输出移除了复杂嵌入对象，原件 SHA-256 未变。
+## 2026-12-03 17:11:12 | watermark
+- 摘要：Move complex watermark beside page-range option
+- 文件：Fengxi_Toolbox.py, full_debug_test.py, memory/categories/watermark-and-remove.md
+- 说明：Moved checkbox into same horizontal page-range row after first+random option, restored copy-guard block height, no behavior changes. GUI geometry and dedicated regression passed; smoke 17/17 and layout detector clean. Full suite interrupted by pre-existing intermittent PDF password and PowerPoint COM errors.
+
+## 2026-12-03 16:57:48 | watermark
+- 摘要：Complex batch watermark and copy-guard user text
+- 文件：Fengxi_Toolbox.py, tools/fx_watermark_core.py, tools/fx_watermark_finish.py, tools/fx_edit_password_regression.py, full_debug_test.py, memory/categories/watermark-and-remove.md
+- 说明：Added opt-in mixed text/raster/single-fused PDF watermark with Word/PPT conversion and bounded guard phrase insertion; persisted settings; added regressions. smoke 17/17, full_debug 304/304, py_compile and diff check passed. Single fused page loses selectable text.
 
 ## 2026-11-21 20:20:03 | watermark
 - 摘要：Use Word Text Recovery Converter on legacy DOC retries

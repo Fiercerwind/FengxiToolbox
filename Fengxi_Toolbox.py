@@ -3810,6 +3810,7 @@ def add_watermark_to_pdf(
     insert_page_pdf_bytes=None,
     insert_page_position="end",
     edit_password=None,
+    complex_mode=False,
 ):
     return _watermark_core_add_watermark_to_pdf(
         src,
@@ -3826,6 +3827,7 @@ def add_watermark_to_pdf(
         insert_page_pdf_bytes=insert_page_pdf_bytes,
         insert_page_position=insert_page_position,
         edit_password=edit_password,
+        complex_mode=complex_mode,
     )
 
 
@@ -13418,6 +13420,9 @@ def _install_watermark_copy_guard_ui(app):
     if getattr(app, "wm_copy_guard_strength_var", None) is None:
         app.wm_copy_guard_strength_var = tkinter.StringVar(value="标准")
 
+    if getattr(app, "wm_complex_mode_var", None) is None:
+        app.wm_complex_mode_var = tkinter.BooleanVar(value=False)
+
     frame = customtkinter.CTkFrame(parent, fg_color="transparent", height=104)
     frame._fx_wm_copy_guard_module = True
     try:
@@ -13463,6 +13468,26 @@ def _install_watermark_copy_guard_ui(app):
     switch.pack(side="left", fill="x", expand=True)
     strength_control.pack(side="right", padx=(12, 0))
 
+    range_radio = getattr(app, "_fx_wm_range_random_radio", None)
+    if range_radio is None:
+        _install_watermark_range_options(app)
+        range_radio = getattr(app, "_fx_wm_range_random_radio", None)
+    range_parent = getattr(range_radio, "master", None)
+    if range_radio is not None and range_radio.winfo_manager() == "pack":
+        range_radio.pack_configure(side="left", anchor="center", padx=(20, 0), pady=0)
+
+    complex_switch = customtkinter.CTkCheckBox(
+        range_parent if range_parent is not None else frame,
+        text="复杂水印（文字 / 图片 / 单页融合）",
+        variable=app.wm_complex_mode_var,
+        height=30,
+        font=customtkinter.CTkFont(size=12),
+    )
+    if range_parent is not None:
+        complex_switch.pack(side="left", anchor="center", padx=(24, 0))
+    else:
+        complex_switch.pack(fill="x", pady=(2, 0))
+
     hint = customtkinter.CTkLabel(
         frame,
         text="",
@@ -13484,7 +13509,7 @@ def _install_watermark_copy_guard_ui(app):
             text=(
                 "PDF 插入不可见文本块，Word 在段间插入 1pt 白色乱码段落；"
                 "干扰块含字母、数字、符号和乱码。单段复制正常，跨段或整份复制会混入干扰。"
-                f"{strength_hint}"
+                f"{strength_hint} 复杂模式会将 Word/PPT 转为 PDF；每份文件最多一页整页融合，该页不可选字。"
             )
         )
 
@@ -13493,6 +13518,7 @@ def _install_watermark_copy_guard_ui(app):
     except Exception:
         frame.pack(fill="x", padx=24, pady=(0, 8))
     app.wm_copy_guard_switch = switch
+    app.wm_complex_mode_switch = complex_switch
     app.wm_copy_guard_strength_control = strength_control
     app.wm_copy_guard_hint_label = hint
     app._fx_wm_copy_guard_frame = frame
@@ -13712,10 +13738,11 @@ def _get_watermark_settings(app):
         "color": color,
         "page_range": page_range,
         "force_mode": overwrite_mode == "force",
-        "convert_pdf": bool(_safe_var_get(app, "wm_convert_pdf", False)),
+        "convert_pdf": bool(_safe_var_get(app, "wm_convert_pdf", False) or _safe_var_get(app, "wm_complex_mode_var", False)),
         "delete_source": bool(_safe_var_get(app, "wm_delete_var", False)),
         "copy_guard_enabled": bool(_safe_var_get(app, "wm_copy_guard_enabled_var", False)),
         "copy_guard_strength": _get_watermark_copy_guard_strength(app),
+        "complex_mode": bool(_safe_var_get(app, "wm_complex_mode_var", False)),
         "adaptive_page_size": bool(_safe_var_get(app, "wm_adaptive_page_size_var", True)),
         "insert_page_enabled": bool(_safe_var_get(app, "wm_insert_page_enabled_var", False)),
         "insert_page_position": str(_safe_var_get(app, "wm_insert_page_position_var", "结尾") or "结尾"),
@@ -13967,6 +13994,7 @@ def _watermark_render_pdf(src, dst, settings):
         "opacity": settings["opacity"],
         "angle": settings["angle"],
         "color": settings.get("color", WATERMARK_DEFAULT_COLOR),
+        "adaptive_page_size": settings.get("adaptive_page_size", True),
     }
     status = add_watermark_to_pdf(
         str(src),
@@ -13982,6 +14010,7 @@ def _watermark_render_pdf(src, dst, settings):
         insert_page_pdf_bytes=settings.get("_insert_page_pdf_bytes") if settings.get("insert_page_enabled") else None,
         insert_page_position=_normalize_watermark_insert_page_position(settings.get("insert_page_position")),
         edit_password=settings.get("edit_password") if settings.get("edit_password_enabled") else None,
+        complex_mode=settings.get("complex_mode", False),
     )
     return status
 
@@ -14653,6 +14682,8 @@ def _run_watermark_task(app, input_value):
             logs,
             f"[复制干扰层] 已开启（{strength_label}）| 应用于 PDF、直接输出的 Word，以及转成 PDF 的 Word/PPT；默认显示和打印不变。",
         )
+    if settings.get("complex_mode"):
+        _watermark_log(app, logs, "[复杂水印] 文字、图片混合；每份 PDF 最多融合一页。Word/PPT 输出 PDF，融合页文字不可复制。")
     if settings.get("adaptive_page_size"):
         _watermark_log(app, logs, "[页面适配] 已开启 | 特殊尺寸 PDF 将按页面大小居中水印，相同尺寸自动复用。")
     if rule_skipped_files:
@@ -15199,6 +15230,8 @@ def _run_watermark_task(app, input_value):
                             convert_status = convert_word_to_pdf_with_recovery(src, raw_pdf)
                             if _watermark_status_kind(convert_status) == "skipped":
                                 status = convert_status
+                            elif (str(convert_status).strip() != "SUCCESS" or not raw_pdf.exists()) and settings.get("complex_mode"):
+                                status = f"ERROR:复杂水印需要先转 PDF，转换失败: {convert_status}"
                             elif str(convert_status).strip() != "SUCCESS" or not raw_pdf.exists():
                                 direct_output = target_path.with_suffix(src.suffix)
                                 recovery_mode = "text" if suffix == ".doc" else "auto"
@@ -15727,6 +15760,7 @@ def _capture_preset_settings(app, category=None):
                 "wm_skip_ppt_type_var": bool(_safe_var_get(app, "wm_skip_ppt_type_var", False)),
                 "wm_color_var": _get_watermark_color(app),
                 "wm_copy_guard_enabled_var": bool(_safe_var_get(app, "wm_copy_guard_enabled_var", False)),
+                "wm_complex_mode_var": bool(_safe_var_get(app, "wm_complex_mode_var", False)),
                 "wm_copy_guard_strength_var": WATERMARK_COPY_GUARD_STRENGTH_LABELS.get(
                     _get_watermark_copy_guard_strength(app),
                     "标准",
@@ -15903,6 +15937,7 @@ def _apply_preset_settings(app, preset, switch_task=True):
             "wm_skip_word_type_var",
             "wm_skip_ppt_type_var",
             "wm_copy_guard_enabled_var",
+            "wm_complex_mode_var",
             "wm_adaptive_page_size_var",
             "wm_insert_page_enabled_var",
             "wm_word_fallback_pdf_var",
@@ -16140,6 +16175,7 @@ def _install_watermark_last_settings_memory(app):
         "wm_skip_ppt_type_var",
         "wm_color_var",
         "wm_copy_guard_enabled_var",
+        "wm_complex_mode_var",
         "wm_copy_guard_strength_var",
         "wm_adaptive_page_size_var",
         "wm_insert_page_enabled_var",

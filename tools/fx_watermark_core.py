@@ -320,7 +320,7 @@ def create_watermark_packet(
     return packet
 
 
-def _copy_guard_noise_lines(strength, page_index, document_token, allow_unicode=False):
+def _copy_guard_noise_lines(strength, page_index, document_token, allow_unicode=False, watermark_text=""):
     block_count = COPY_GUARD_STRENGTH_BLOCKS[normalize_copy_guard_strength(strength)]
     ascii_fragments = ("A9x", "xY7", "Z_9", "Q2", "7K#", "m4@")
     # Keep these as escapes so the source file remains encoding-independent.
@@ -343,11 +343,15 @@ def _copy_guard_noise_lines(strength, page_index, document_token, allow_unicode=
         fragments = unicode_fragments if slot % 2 else ascii_fragments
         fragment = fragments[int(first[4:8], 16) % len(fragments)]
         separator = "|#@/"[int(first[2:4], 16) % 4]
-        lines.append(f"{COPY_GUARD_TEXT_PREFIX}{slot:02d}{separator}{fragment}{first}{separator}{second[:24]}")
+        # Place the user's watermark phrase in recurring, non-adjacent blocks.
+        # Keep each block bounded even when a multiline watermark was entered.
+        phrase = " ".join(str(watermark_text or "").split())[:80]
+        payload = f"{separator}{phrase}" if phrase and slot % 3 == 1 else ""
+        lines.append(f"{COPY_GUARD_TEXT_PREFIX}{slot:02d}{separator}{fragment}{first}{payload}{separator}{second[:24]}")
     return lines
 
 
-def create_copy_guard_packet(page_size, strength="standard", page_index=0, document_token=None):
+def create_copy_guard_packet(page_size, strength="standard", page_index=0, document_token=None, watermark_text=""):
     """Build an invisible edge-text overlay for whole-page text extraction."""
 
     try:
@@ -356,7 +360,7 @@ def create_copy_guard_packet(page_size, strength="standard", page_index=0, docum
     except Exception:
         page_width, page_height = A4
     token = str(document_token or secrets.token_hex(16))
-    lines = _copy_guard_noise_lines(strength, page_index, token, allow_unicode=True)
+    lines = _copy_guard_noise_lines(strength, page_index, token, allow_unicode=True, watermark_text=watermark_text)
 
     packet = io.BytesIO()
     pdf = canvas.Canvas(packet, pagesize=(page_width, page_height))
@@ -485,7 +489,7 @@ def _page_has_direct_text_resources(page):
         return True
 
 
-def _inject_copy_guard_into_pikepdf(pdf, pikepdf, strength, document_token):
+def _inject_copy_guard_into_pikepdf(pdf, pikepdf, strength, document_token, watermark_text=""):
     """Add guard instructions to an already-open pikepdf document."""
 
     text_show_operators = {"Tj", "TJ", "'", '"'}
@@ -531,7 +535,7 @@ def _inject_copy_guard_into_pikepdf(pdf, pikepdf, strength, document_token):
                     # paragraph/text block does not cross into a guard block.
                     text_block_indexes.append(index)
                 block_has_text = False
-        lines = _copy_guard_noise_lines(strength, page_index, document_token, allow_unicode=True)
+        lines = _copy_guard_noise_lines(strength, page_index, document_token, allow_unicode=True, watermark_text=watermark_text)
         left, bottom, _width, height = _copy_guard_page_size(page)
         top_margin = min(12.0, max(2.0, height * 0.02))
         available_height = max(1.0, height - (top_margin * 2.0))
@@ -625,7 +629,7 @@ def _fast_copy_guard_preflight(src_path, check_text):
     return visible_exists, guard_exists
 
 
-def _add_interleaved_copy_guard_to_pdf(src_path, dst_path, strength, document_token, **finish_options):
+def _add_interleaved_copy_guard_to_pdf(src_path, dst_path, strength, document_token, watermark_text="", **finish_options):
     """Interleave invisible blocks between existing text blocks using pikepdf."""
 
     try:
@@ -635,7 +639,7 @@ def _add_interleaved_copy_guard_to_pdf(src_path, dst_path, strength, document_to
 
     try:
         with pikepdf.Pdf.open(str(src_path)) as pdf:
-            _inject_copy_guard_into_pikepdf(pdf, pikepdf, strength, document_token)
+            _inject_copy_guard_into_pikepdf(pdf, pikepdf, strength, document_token, watermark_text)
             save_options = finish_pikepdf(pdf, **finish_options)
             pdf.save(str(dst_path), **save_options)
         return "SUCCESS"
@@ -653,6 +657,7 @@ def _add_watermark_and_copy_guard_to_pdf(
     adaptive_page_size=False,
     watermark_spec=None,
     font_path_resolver=None,
+    watermark_text="",
     **finish_options,
 ):
     """Apply the visible overlay and copy guard in one pikepdf write."""
@@ -700,6 +705,7 @@ def _add_watermark_and_copy_guard_to_pdf(
                 pikepdf,
                 copy_guard_strength,
                 document_token,
+                watermark_text,
             )
             pdf.docinfo[pikepdf.Name("/Keywords")] = WATERMARK_MARKER
             pdf.docinfo[pikepdf.Name("/Creator")] = WATERMARK_CREATOR
@@ -855,6 +861,92 @@ def _open_pdf_reader_for_watermark(src_path):
             return None, repair_path, f"ERROR:{first_exc}; repair read failed: {repair_exc}"
 
 
+def _render_complex_pdf(src_path, dst_path, spec, page_range, apply_visible,
+                        apply_copy_guard, strength, token, font_path_resolver,
+                        **finish_options):
+    """Mix selectable text, raster text, and one flattened source page."""
+    import fitz
+    import pikepdf
+    from reportlab.lib.utils import ImageReader
+
+    overlays = []
+    flattened = None
+    try:
+        with pikepdf.open(str(src_path)) as pdf:
+            targets = sorted(_select_watermark_page_indexes(len(pdf.pages), page_range)) if apply_visible else []
+            for ordinal, index in enumerate(targets):
+                page = pdf.pages[index]
+                width, height, rotation = _page_geometry(page)
+                packet = create_watermark_packet(
+                    spec.get("content", ""), spec.get("font_name", ""),
+                    spec.get("font_size", 36), spec.get("opacity", 0.2),
+                    spec.get("angle", 45), color=spec.get("color"),
+                    english_font_name=spec.get("english_font_name"),
+                    font_path_resolver=font_path_resolver, page_size=(width, height),
+                    scale_font_to_page=bool(spec.get("adaptive_page_size")),
+                    page_rotation=rotation,
+                )
+                kind = "fused" if ordinal == len(targets) - 1 else ("image" if ordinal % 2 else "text")
+                if kind == "image":
+                    with fitz.open(stream=packet.getvalue(), filetype="pdf") as source:
+                        pix = source[0].get_pixmap(matrix=fitz.Matrix(2, 2), alpha=True)
+                        image_bytes = pix.tobytes("png")
+                    image_packet = io.BytesIO()
+                    surface = canvas.Canvas(image_packet, pagesize=(width, height))
+                    surface.drawImage(ImageReader(io.BytesIO(image_bytes)), 0, 0,
+                                      width=width, height=height, mask="auto")
+                    surface.save()
+                    image_packet.seek(0)
+                    packet = image_packet
+                overlay = pikepdf.open(packet)
+                overlays.append(overlay)
+                page.add_overlay(overlay.pages[0], push_stack=True, shrink=False, expand=False)
+
+            if targets:
+                fused_index = targets[-1]
+                intermediate = io.BytesIO()
+                pdf.save(intermediate)
+                with fitz.open(stream=intermediate.getvalue(), filetype="pdf") as rendered:
+                    source_page = rendered[fused_index]
+                    pix = source_page.get_pixmap(matrix=fitz.Matrix(2, 2), alpha=False)
+                    with fitz.open() as flat_doc:
+                        flat_page = flat_doc.new_page(width=source_page.rect.width,
+                                                     height=source_page.rect.height)
+                        flat_page.insert_image(flat_page.rect, stream=pix.tobytes("png"))
+                        flattened = pikepdf.open(io.BytesIO(flat_doc.tobytes()))
+                pdf.pages[fused_index] = flattened.pages[0]
+
+            if apply_copy_guard:
+                _inject_copy_guard_into_pikepdf(pdf, pikepdf, strength, token,
+                                               spec.get("content", ""))
+                if targets:
+                    # The fused page has no text resources for the interleaver.
+                    # Add its invisible guard after rasterization instead.
+                    fused_page = pdf.pages[targets[-1]]
+                    fused_width, fused_height, _rotation = _page_geometry(fused_page)
+                    guard_packet = create_copy_guard_packet(
+                        (fused_width, fused_height), strength, targets[-1], token,
+                        watermark_text=spec.get("content", ""),
+                    )
+                    guard_overlay = pikepdf.open(guard_packet)
+                    overlays.append(guard_overlay)
+                    fused_page.add_overlay(guard_overlay.pages[0], push_stack=True,
+                                           shrink=False, expand=False)
+                pdf.docinfo[pikepdf.Name(COPY_GUARD_METADATA_KEY)] = COPY_GUARD_METADATA_VALUE
+            if apply_visible:
+                pdf.docinfo[pikepdf.Name("/Keywords")] = WATERMARK_MARKER
+                pdf.docinfo[pikepdf.Name("/Creator")] = WATERMARK_CREATOR
+            pdf.save(str(dst_path), **finish_pikepdf(pdf, **finish_options))
+        return "SUCCESS"
+    except Exception as exc:
+        return f"ERROR:complex watermark failed: {exc}"
+    finally:
+        for overlay in overlays:
+            overlay.close()
+        if flattened is not None:
+            flattened.close()
+
+
 def add_watermark_to_pdf(
     src,
     dst,
@@ -870,6 +962,7 @@ def add_watermark_to_pdf(
     insert_page_pdf_bytes=None,
     insert_page_position="end",
     edit_password=None,
+    complex_mode=False,
 ):
     """Apply the watermark packet to a PDF and return a runtime-compatible status."""
 
@@ -921,6 +1014,17 @@ def add_watermark_to_pdf(
             handle.close()
             output_path = temp_path
 
+        if complex_mode:
+            complex_source = Path(repair_path) if repair_path is not None else src_path
+            status = _render_complex_pdf(
+                complex_source, output_path, dict(watermark_spec or {}), page_range,
+                apply_visible_watermark, apply_copy_guard, copy_guard_strength,
+                copy_guard_token, font_path_resolver, **finish_options,
+            )
+            if status == "SUCCESS" and temp_path is not None:
+                os.replace(str(temp_path), str(dst_path))
+            return status
+
         if apply_copy_guard:
             one_pass_source = Path(repair_path) if repair_path is not None else src_path
             one_pass_status = _add_watermark_and_copy_guard_to_pdf(
@@ -933,6 +1037,7 @@ def add_watermark_to_pdf(
                 adaptive_page_size=adaptive_page_size,
                 watermark_spec=watermark_spec,
                 font_path_resolver=font_path_resolver,
+                watermark_text=check_text or "",
                 **finish_options,
             )
             if one_pass_status == "SUCCESS":
@@ -1007,6 +1112,7 @@ def add_watermark_to_pdf(
                 output_path,
                 copy_guard_strength,
                 copy_guard_token,
+                watermark_text=check_text or "",
                 **finish_options,
             )
             if guard_status != "SUCCESS":
@@ -1228,7 +1334,7 @@ def _append_word_copy_guard_paragraphs(range_owner, lines):
     return added
 
 
-def _add_word_copy_guard_to_text_frame(text_frame, strength, document_token, frame_index):
+def _add_word_copy_guard_to_text_frame(text_frame, strength, document_token, frame_index, watermark_text=""):
     try:
         if not bool(text_frame.HasText):
             return 0
@@ -1248,6 +1354,7 @@ def _add_word_copy_guard_to_text_frame(text_frame, strength, document_token, fra
         0,
         f"{document_token}:frame:{frame_index}",
         allow_unicode=True,
+        watermark_text=watermark_text,
     )
     if not meaningful:
         return 0
@@ -1277,7 +1384,7 @@ def _add_word_copy_guard_to_text_frame(text_frame, strength, document_token, fra
     return added
 
 
-def _add_word_copy_guard_to_shapes(doc, strength, document_token):
+def _add_word_copy_guard_to_shapes(doc, strength, document_token, watermark_text=""):
     added = 0
     try:
         shapes = doc.Shapes
@@ -1292,20 +1399,21 @@ def _add_word_copy_guard_to_shapes(doc, strength, document_token):
                 strength,
                 document_token,
                 index,
+                watermark_text,
             )
         except Exception:
             continue
     return added
 
 
-def _add_word_copy_guard(doc, strength, document_token):
+def _add_word_copy_guard(doc, strength, document_token, watermark_text=""):
     """Insert visually neutral guard paragraphs only at body-paragraph boundaries."""
 
     paragraphs = _word_meaningful_paragraph_ranges(doc)
     if not paragraphs:
         return 0
 
-    lines = _copy_guard_noise_lines(strength, 0, document_token, allow_unicode=True)
+    lines = _copy_guard_noise_lines(strength, 0, document_token, allow_unicode=True, watermark_text=watermark_text)
     boundary_positions = [end for _start, end in paragraphs[:-1]]
     if not boundary_positions:
         return _append_word_copy_guard_paragraphs(doc.Content, lines)
@@ -1935,11 +2043,13 @@ def add_watermark_to_word(
                     doc,
                     copy_guard_strength,
                     secrets.token_hex(16),
+                    text,
                 )
                 guard_added += _add_word_copy_guard_to_shapes(
                     doc,
                     copy_guard_strength,
                     secrets.token_hex(16),
+                    text,
                 )
                 if guard_added > 0:
                     _mark_word_copy_guard(doc)

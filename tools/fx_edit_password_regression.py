@@ -43,6 +43,7 @@ def run_edit_password_tests(mod, app, root, record):
             "wm_copy_skipped_var": True, "wm_skip_pdf_type_var": False,
             "wm_skip_word_type_var": True, "wm_skip_ppt_type_var": False,
             "wm_overwrite_var": "force", "wm_copy_guard_enabled_var": False,
+            "wm_complex_mode_var": False,
         }.items():
             mod._safe_var_set(app, name, value)
         app.enable_multithread.set(True)
@@ -57,7 +58,9 @@ def run_edit_password_tests(mod, app, root, record):
         record("watermark_edit_password_parallel_and_existing_output",
                result.get("success_count") == 2 and result.get("failed_count") == 0
                and protected(output / "normal_a.pdf") and protected(output / "normal_b.pdf"),
-               "PDF opens without password; owner password matches; editing permissions denied")
+               {"counts": (result.get("success_count"), result.get("failed_count")),
+                "failures": [line for line in getattr(app, "_fx_last_task_logs", [])
+                             if "失败:" in line]})
         record("watermark_edit_password_rule_and_type_skips_unchanged",
                result.get("skipped_count") == 2
                and (output / "SKIP.pdf").read_bytes() == (folder / "SKIP.pdf").read_bytes()

@@ -589,3 +589,14 @@
 - 同一 PDF 内相同的宽度、高度和旋转角度只生成一次水印层并复用，避免按页生成导致速度下降；标准 A4 页面继续复用原有水印包。
 - pikepdf 单次写入路径和 pypdf 兼容回退路径都支持该选项；Word/PPT 路径不改变，只有转换为 PDF 后才使用 PDF 页面适配。
 - 回归覆盖：混合横竖特殊尺寸 PDF 的居中比例、尺寸变体缓存次数、UI 开关、上次设置记忆。
+
+## 2026-12-03 Batch complex watermark and copy-guard phrase
+- Hidden copy guard now intermittently includes up to 80 characters of the entered watermark phrase alongside existing mixed noise, in both PDF text blocks and direct Word paragraphs/shapes. It stays off unless copy guard is selected.
+- `复杂水印` defaults off and is saved with the batch watermark settings/checkpoint identity. In PDF output, selected pages alternate selectable text and rasterized-text image; the last selected page (at most one per file) is flattened with its original page content. A single selected page is flattened. That page loses text selection; annotations and links on that page are not preserved by rasterization. Other pages remain vector/text based.
+- Selecting complex mode converts Word/PPT to PDF before applying this PDF mode. If a Word conversion fails, complex mode reports an error rather than quietly falling back to an ordinary Word watermark. A flattened page can still receive the invisible copy guard after rasterization.
+- Existing mode remains unchanged when the switch is off. `smoke_test.py` passed 17/17; targeted PDF three-page text/image/fused and fused+guard probes passed. One earlier full-suite run saw an intermittent existing-output parallel edit-password failure; the final run passed 304/304 after adding a bounded Windows publish retry. The release package built and its GUI process launched successfully.
+
+## 2026-12-03 Complex-watermark control placement
+- Moved the existing `复杂水印（文字 / 图片 / 单页融合）` checkbox from the left copy-guard block into the page-range row, immediately after `第一页 + 随机一页`. Restored the copy-guard block to its original 104px height. No watermark processing or preference logic changed.
+- Real GUI probe: both controls share the same row and parent; the range option starts at x=350 and the checkbox at x=592, both at y=0, with the checkbox fully within the 818px parent.
+- Regression `watermark_complex_mode_next_to_first_random_range` passed; `smoke_test.py` passed 17/17; Python compilation and layout detector passed. The full-debug run was interrupted by an intermittent existing PDF edit-password `PasswordError` followed by PowerPoint COM Close/Quit errors, unrelated to this layout change.

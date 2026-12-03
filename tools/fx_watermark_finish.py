@@ -112,9 +112,16 @@ def publish_watermark_output(destination, process, verify):
         status = process(staging)
         if str(status).strip().upper().startswith("SUCCESS"):
             verify(staging)
-            os.replace(staging, destination)
+            for attempt in range(4):
+                try:
+                    os.replace(staging, destination)
+                    break
+                except PermissionError:
+                    if attempt == 3:
+                        raise
+                    time.sleep((0.1, 0.25, 0.5)[attempt])
         return status
-    except Exception:
-        return "ERROR:输出处理或验证失败，未提交结果"
+    except Exception as exc:
+        return f"ERROR:输出处理或验证失败，未提交结果 ({type(exc).__name__}: {exc})"
     finally:
         _remove_staging_file(staging)
