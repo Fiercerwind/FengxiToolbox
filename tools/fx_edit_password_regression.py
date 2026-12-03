@@ -1,15 +1,63 @@
 """Integration checks for batch watermark editing passwords."""
 
+import time
 from pathlib import Path
 
 import pikepdf
 from reportlab.pdfgen import canvas
 
 
+def _retry_powerpoint_com_action(operation, *, delays=(0, 0.15, 0.35, 0.75)):
+    import pywintypes
+
+    for attempt, delay in enumerate(delays):
+        if delay:
+            time.sleep(delay)
+        try:
+            return operation()
+        except pywintypes.com_error:
+            if attempt == len(delays) - 1:
+                raise
+
+
+def powerpoint_transient_cleanup_probe():
+    import pywintypes
+
+    retry = globals().get("_retry_powerpoint_com_action")
+    if not callable(retry):
+        return False, {"error": "PowerPoint COM retry helper missing"}
+    calls = {"close": 0, "quit": 0, "persistent": 0}
+
+    def transient_close():
+        calls["close"] += 1
+        if calls["close"] == 1:
+            raise pywintypes.com_error(-2147352567, "Call was rejected", None, None)
+
+    def transient_quit():
+        calls["quit"] += 1
+        if calls["quit"] == 1:
+            raise pywintypes.com_error(-2147352567, "Call was rejected", None, None)
+
+    def persistent_failure():
+        calls["persistent"] += 1
+        raise pywintypes.com_error(-2147352567, "Call was rejected", None, None)
+
+    retry(transient_close, delays=(0, 0))
+    retry(transient_quit, delays=(0, 0))
+    try:
+        retry(persistent_failure, delays=(0, 0))
+        persistent_reported = False
+    except pywintypes.com_error:
+        persistent_reported = True
+    return calls == {"close": 2, "quit": 2, "persistent": 2} and persistent_reported, calls
+
+
 def run_edit_password_tests(mod, app, root, record):
     folder = root / "watermark_edit_password"
     folder.mkdir()
     password = "FX-edit-2026"
+    retry_ok, retry_detail = powerpoint_transient_cleanup_probe()
+    record("watermark_powerpoint_transient_com_cleanup_retry", retry_ok, retry_detail)
 
     def pdf(path):
         writer = canvas.Canvas(str(path))
@@ -205,22 +253,36 @@ def run_edit_password_tests(mod, app, root, record):
         import win32com.client
         pythoncom.CoInitialize()
         ppt = None
+        presentation = None
+        ppt_success = False
+        ppt_error = ""
         try:
             ppt = win32com.client.DispatchEx("PowerPoint.Application")
             presentation = ppt.Presentations.Add()
             presentation.Slides.Add(1, 11)
             ppt_source = folder / "slides.pptx"
             presentation.SaveAs(str(ppt_source))
-            presentation.Close()
+            _retry_powerpoint_com_action(presentation.Close)
+            presentation = None
             app.run_process(str(ppt_source), "watermark")
             ppt_result = mod._get_last_task_result(app)
             outputs = [Path(p) for p in ppt_result.get("outputs", []) if str(p).endswith(".pdf")]
-            record("watermark_edit_password_ppt_converted_pdf",
-                   ppt_result.get("success_count") == 1 and bool(outputs) and protected(outputs[0]))
+            ppt_success = ppt_result.get("success_count") == 1 and bool(outputs) and protected(outputs[0])
+        except Exception as exc:
+            ppt_error = f"PowerPoint workflow: {type(exc).__name__}: {exc}"
         finally:
+            if presentation is not None:
+                try:
+                    _retry_powerpoint_com_action(presentation.Close)
+                except Exception as exc:
+                    ppt_error += f"; Close: {type(exc).__name__}: {exc}"
             if ppt is not None:
-                ppt.Quit()
+                try:
+                    _retry_powerpoint_com_action(ppt.Quit)
+                except Exception as exc:
+                    ppt_error += f"; Quit: {type(exc).__name__}: {exc}"
             pythoncom.CoUninitialize()
+        record("watermark_edit_password_ppt_converted_pdf", ppt_success and not ppt_error, ppt_error)
 
         original_verify = mod.verify_pdf_output
         def fail_protection(*args):

@@ -15,7 +15,7 @@ import tempfile
 import zipfile
 from contextlib import nullcontext
 from pathlib import Path
-from tools.fx_watermark_finish import finish_pikepdf, finish_pypdf
+from tools.fx_watermark_finish import finish_pikepdf, finish_pypdf, save_pikepdf_output
 
 from pypdf import PdfReader, PdfWriter
 from reportlab.lib.pagesizes import A4
@@ -641,7 +641,7 @@ def _add_interleaved_copy_guard_to_pdf(src_path, dst_path, strength, document_to
         with pikepdf.Pdf.open(str(src_path)) as pdf:
             _inject_copy_guard_into_pikepdf(pdf, pikepdf, strength, document_token, watermark_text)
             save_options = finish_pikepdf(pdf, **finish_options)
-            pdf.save(str(dst_path), **save_options)
+            save_pikepdf_output(pdf, dst_path, save_options)
         return "SUCCESS"
     except Exception as exc:
         return f"ERROR:copy guard interleave failed: {exc}"
@@ -711,7 +711,7 @@ def _add_watermark_and_copy_guard_to_pdf(
             pdf.docinfo[pikepdf.Name("/Creator")] = WATERMARK_CREATOR
             pdf.docinfo[pikepdf.Name(COPY_GUARD_METADATA_KEY)] = COPY_GUARD_METADATA_VALUE
             save_options = finish_pikepdf(pdf, **finish_options)
-            pdf.save(str(dst_path), **save_options)
+            save_pikepdf_output(pdf, dst_path, save_options)
         return "SUCCESS"
     except Exception as exc:
         return f"ERROR:single-pass copy guard failed: {exc}"
@@ -936,7 +936,7 @@ def _render_complex_pdf(src_path, dst_path, spec, page_range, apply_visible,
             if apply_visible:
                 pdf.docinfo[pikepdf.Name("/Keywords")] = WATERMARK_MARKER
                 pdf.docinfo[pikepdf.Name("/Creator")] = WATERMARK_CREATOR
-            pdf.save(str(dst_path), **finish_pikepdf(pdf, **finish_options))
+            save_pikepdf_output(pdf, dst_path, finish_pikepdf(pdf, **finish_options))
         return "SUCCESS"
     except Exception as exc:
         return f"ERROR:complex watermark failed: {exc}"

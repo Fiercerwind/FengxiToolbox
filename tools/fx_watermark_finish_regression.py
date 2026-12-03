@@ -1,6 +1,9 @@
 """End-to-end checks for single-save finishing and transactional publishing."""
 
+import concurrent.futures
+import io
 import statistics
+import threading
 import time
 
 import pikepdf
@@ -10,6 +13,35 @@ from reportlab.pdfgen import canvas
 from tools.fx_edit_password import protect_pdf_editing
 from tools.fx_watermark_finish import verify_pdf_output
 import tools.fx_watermark_core as core
+
+
+def parallel_pdf_verification_probe(path, password):
+    """Force a concurrent open so verification races fail deterministically."""
+    original_open = pikepdf.open
+    active = 0
+    active_lock = threading.Lock()
+
+    def concurrent_open(*args, **kwargs):
+        nonlocal active
+        with active_lock:
+            active += 1
+            overlap = active > 1
+        try:
+            time.sleep(0.004)
+            if overlap:
+                raise pikepdf.PasswordError("simulated concurrent PDF password open")
+            return original_open(*args, **kwargs)
+        finally:
+            with active_lock:
+                active -= 1
+
+    try:
+        pikepdf.open = concurrent_open
+        with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
+            jobs = [pool.submit(verify_pdf_output, path, password) for _ in range(18)]
+            return [type(job.exception()).__name__ for job in jobs if job.exception() is not None]
+    finally:
+        pikepdf.open = original_open
 
 
 def run_watermark_finish_tests(mod, app, root, record):
@@ -54,6 +86,46 @@ def run_watermark_finish_tests(mod, app, root, record):
             correct = len(doc.pages) == 17 and doc.is_encrypted and not doc.allow.modify_other
         record(f"watermark_pdf_single_save_insert_password_guard_{guard}",
                status == "SUCCESS" and correct and sum(counts.values()) == 1, dict(counts))
+
+    verify_errors = parallel_pdf_verification_probe(folder / "output_False.pdf", password)
+    record("watermark_parallel_pdf_password_verification_isolated",
+           not verify_errors, {"failures": len(verify_errors), "sample": verify_errors[:3]})
+
+    save_lock = threading.Lock()
+    encrypted_saves = 0
+
+    def reject_parallel_encrypted_save(pdf, *args, **kwargs):
+        nonlocal encrypted_saves
+        if kwargs.get("encryption") is None:
+            return original_save(pdf, *args, **kwargs)
+        with save_lock:
+            encrypted_saves += 1
+            overlap = encrypted_saves > 1
+        try:
+            time.sleep(0.015)
+            if overlap:
+                raise RuntimeError("simulated concurrent encrypted PDF save")
+            return original_save(pdf, *args, **kwargs)
+        finally:
+            with save_lock:
+                encrypted_saves -= 1
+
+    def save_one(index):
+        return core._add_watermark_and_copy_guard_to_pdf(
+            source, folder / f"parallel_guard_{index}.pdf",
+            io.BytesIO(mod._watermark_make_pdf_packet(settings).getvalue()),
+            "first", "standard", f"probe-{index}", edit_password=password,
+        )
+
+    pikepdf.Pdf.save = reject_parallel_encrypted_save
+    try:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
+            save_statuses = list(pool.map(save_one, range(12)))
+    finally:
+        pikepdf.Pdf.save = original_save
+    record("watermark_parallel_guard_password_save_isolated",
+           all(status == "SUCCESS" for status in save_statuses),
+           [status for status in save_statuses if status != "SUCCESS"][:2])
 
     original_fast = core._add_watermark_and_copy_guard_to_pdf
     core._add_watermark_and_copy_guard_to_pdf = lambda *args, **kwargs: "ERROR:simulate fast-path failure"

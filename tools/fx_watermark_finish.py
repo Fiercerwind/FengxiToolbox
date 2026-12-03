@@ -3,13 +3,16 @@
 import io
 import os
 import tempfile
+import threading
 import time
+from contextlib import nullcontext
 from pathlib import Path
 
 from tools.fx_edit_password import pdf_edit_encryption
 
 
 INSERT_MARKER = "Fengxi Toolbox"
+_PDF_PASSWORD_VERIFY_LOCK = threading.Lock()
 
 
 def _remove_staging_file(path):
@@ -39,6 +42,15 @@ def finish_pikepdf(pdf, *, insert_page_pdf_bytes=None, insert_page_position="end
     return {"encryption": pdf_edit_encryption(edit_password)} if edit_password is not None else {}
 
 
+def save_pikepdf_output(pdf, destination, save_options):
+    options = dict(save_options or {})
+    if options.get("encryption") is not None:
+        with _PDF_PASSWORD_VERIFY_LOCK:
+            pdf.save(str(destination), **options)
+    else:
+        pdf.save(str(destination), **options)
+
+
 def finish_pypdf(writer, *, insert_page_pdf_bytes=None, insert_page_position="end", edit_password=None):
     from pypdf import PdfReader
     from pypdf.constants import UserAccessPermissions as Permission
@@ -63,17 +75,20 @@ def finish_pypdf(writer, *, insert_page_pdf_bytes=None, insert_page_position="en
 def verify_pdf_output(path, edit_password=None):
     import pikepdf
 
-    with pikepdf.open(path) as pdf:
-        if not len(pdf.pages):
-            raise ValueError("输出 PDF 没有页面")
+    # Concurrent password opens in pikepdf can report invalid passwords for
+    # independently valid files. Keep rendering parallel; serialize this check.
+    with _PDF_PASSWORD_VERIFY_LOCK if edit_password is not None else nullcontext():
+        with pikepdf.open(path) as pdf:
+            if not len(pdf.pages):
+                raise ValueError("输出 PDF 没有页面")
+            if edit_password is not None:
+                if not pdf.is_encrypted or any((pdf.allow.modify_other, pdf.allow.modify_annotation,
+                                               pdf.allow.modify_assembly, pdf.allow.modify_form)):
+                    raise ValueError("PDF 编辑密码保护验证失败")
         if edit_password is not None:
-            if not pdf.is_encrypted or any((pdf.allow.modify_other, pdf.allow.modify_annotation,
-                                           pdf.allow.modify_assembly, pdf.allow.modify_form)):
-                raise ValueError("PDF 编辑密码保护验证失败")
-    if edit_password is not None:
-        with pikepdf.open(path, password=edit_password) as pdf:
-            if not pdf.owner_password_matched:
-                raise ValueError("PDF 编辑密码验证失败")
+            with pikepdf.open(path, password=edit_password) as pdf:
+                if not pdf.owner_password_matched:
+                    raise ValueError("PDF 编辑密码验证失败")
 
 
 def verify_word_output(path, edit_password=None):
