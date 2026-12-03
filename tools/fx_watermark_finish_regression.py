@@ -7,6 +7,7 @@ import threading
 import time
 
 import pikepdf
+from pypdf import PdfReader
 from pypdf import PdfWriter
 from reportlab.pdfgen import canvas
 
@@ -54,6 +55,49 @@ def run_watermark_finish_tests(mod, app, root, record):
             writer.drawString(40, 800 - line * 16, f"Page {page + 1} line {line + 1}: Sample source text for watermark finishing.")
         writer.showPage()
     writer.save()
+    header_footer_source = folder / "header_footer_source.pdf"
+    writer = canvas.Canvas(str(header_footer_source), pagesize=(612, 792))
+    for index, page_size in enumerate(((612, 792), (792, 612), (595, 842))):
+        writer.setPageSize(page_size)
+        writer.drawString(48, page_size[1] / 2, f"BODY-{index + 1}")
+        writer.showPage()
+    writer.save()
+    header_footer_output = folder / "header_footer_output.pdf"
+    header_footer_settings = {
+        "content": "MAIN-WATERMARK",
+        "font_name": "Helvetica",
+        "english_font_name": "Arial",
+        "font_size": 32,
+        "opacity": 0.2,
+        "angle": 45,
+        "color": "#333333",
+        "adaptive_page_size": True,
+    }
+    header_footer_packet = mod.create_watermark_packet(
+        "MAIN-WATERMARK", "Helvetica", 32, 0.2, 45, color="#333333", english_font_name="Arial"
+    )
+    header_footer_status = mod.add_watermark_to_pdf(
+        str(header_footer_source),
+        str(header_footer_output),
+        header_footer_packet,
+        page_range="first",
+        check_text="MAIN-WATERMARK",
+        force_mode=True,
+        adaptive_page_size=True,
+        watermark_spec=header_footer_settings,
+        header_text="BATCH-HEADER",
+        footer_text="BATCH-FOOTER",
+    )
+    page_text = [page.extract_text() or "" for page in PdfReader(str(header_footer_output)).pages]
+    record(
+        "watermark_pdf_header_footer_all_pages_independent_of_watermark_range",
+        header_footer_status == "SUCCESS"
+        and len(page_text) == 3
+        and all("BATCH-HEADER" in text and "BATCH-FOOTER" in text for text in page_text)
+        and all(("MAIN-WATERMARK" in text) == (index == 0) for index, text in enumerate(page_text)),
+        {"status": header_footer_status, "page_text": page_text},
+    )
+
     template = folder / "template.pdf"
     writer = canvas.Canvas(str(template))
     writer.drawString(40, 700, "INSERTED TEMPLATE")

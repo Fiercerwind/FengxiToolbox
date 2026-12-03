@@ -3392,14 +3392,22 @@ def _tighten_watermark_tab_layout(app, tab):
 
     left_children = list(left_panel.winfo_children())
     preview_frame = next((child for child in left_children if getattr(child, "_fx_wm_color_preview_controls", False)), None)
+    header_footer_frame = next((child for child in left_children if getattr(child, "_fx_wm_header_footer_controls", False)), None)
+    direct_text_area = _widget_direct_child_under(left_panel, getattr(app, "wm_text", None))
     text_area = next(
         (
             child
             for child in left_children[1:]
-            if child is not preview_frame and not getattr(child, "_fx_wm_color_preview_controls", False)
+            if child is not preview_frame
+            and child is not header_footer_frame
+            and not getattr(child, "_fx_wm_copy_guard_module", False)
+            and not getattr(child, "_fx_wm_color_preview_controls", False)
+            and not getattr(child, "_fx_wm_header_footer_controls", False)
         ),
         None,
     )
+    if direct_text_area is not None and direct_text_area not in {preview_frame, header_footer_frame}:
+        text_area = direct_text_area
     if left_children:
         try:
             left_children[0].pack_configure(anchor="w", padx=24, pady=(18, 8))
@@ -3407,15 +3415,32 @@ def _tighten_watermark_tab_layout(app, tab):
             pass
     if preview_frame is not None:
         try:
-            preview_frame.configure(height=132)
+            preview_frame.configure(height=110)
             preview_frame.pack_propagate(False)
             preview_frame.pack_configure(fill="x", padx=24, pady=(0, 8))
+            preview_label = getattr(app, "wm_preview_label", None)
+            if preview_label is not None:
+                preview_label.configure(height=76)
         except Exception:
             pass
     if text_area is not None:
         try:
-            text_area.configure(height=292 if preview_frame is not None else 390)
+            text_area.configure(height=174 if preview_frame is not None else 250)
             text_area.pack_configure(fill="both", expand=True, padx=24, pady=(0, 18))
+        except Exception:
+            pass
+    if header_footer_frame is not None:
+        try:
+            header_footer_frame.configure(height=38)
+            header_footer_frame.pack_propagate(False)
+            header_footer_frame.pack_configure(fill="x", padx=24, pady=(0, 6))
+        except Exception:
+            pass
+    copy_guard_frame = getattr(app, "_fx_wm_copy_guard_frame", None)
+    if copy_guard_frame is not None:
+        try:
+            copy_guard_frame.configure(height=92)
+            copy_guard_frame.pack_propagate(False)
         except Exception:
             pass
 
@@ -3783,7 +3808,9 @@ def _install_system_watermark_font_support():
 _install_system_watermark_font_support()
 
 
-def create_watermark_packet(content, font_name, font_size, opacity, angle, color=None, english_font_name=None):
+def create_watermark_packet(
+    content, font_name, font_size, opacity, angle, color=None, english_font_name=None,
+):
     return _watermark_core_create_watermark_packet(
         content,
         font_name,
@@ -3811,6 +3838,8 @@ def add_watermark_to_pdf(
     insert_page_position="end",
     edit_password=None,
     complex_mode=False,
+    header_text="",
+    footer_text="",
 ):
     return _watermark_core_add_watermark_to_pdf(
         src,
@@ -3828,6 +3857,10 @@ def add_watermark_to_pdf(
         insert_page_position=insert_page_position,
         edit_password=edit_password,
         complex_mode=complex_mode,
+        header_text=header_text,
+        footer_text=footer_text,
+        font_name=watermark_spec.get("font_name", "") if watermark_spec else "",
+        english_font_name=watermark_spec.get("english_font_name", "") if watermark_spec else "",
     )
 
 
@@ -3852,6 +3885,8 @@ def add_watermark_to_word(
     edit_password=None,
     legacy_doc_read_only=False,
     legacy_doc_recovery_mode="auto",
+    header_text="",
+    footer_text="",
 ):
     return _watermark_core_add_watermark_to_word(
         word_app,
@@ -3876,6 +3911,8 @@ def add_watermark_to_word(
         edit_password=edit_password,
         legacy_doc_read_only=legacy_doc_read_only,
         legacy_doc_recovery_mode=legacy_doc_recovery_mode,
+        header_text=header_text,
+        footer_text=footer_text,
     )
 
 
@@ -12147,6 +12184,8 @@ def _patch_watermark_filename_rule_ui():
             self.wm_insert_page_position_var = tkinter.StringVar(value="结尾")
             self.wm_insert_page_path_var = tkinter.StringVar(value="")
             self.wm_word_fallback_pdf_var = tkinter.BooleanVar(value=False)
+            self.wm_header_text_var = tkinter.StringVar(value="")
+            self.wm_footer_text_var = tkinter.StringVar(value="")
             _ensure_watermark_type_skip_vars(self)
 
             skip_switch = _find_watermark_skip_switch(getattr(self, "tab_wm", None), app=self)
@@ -13541,6 +13580,86 @@ def _install_watermark_copy_guard_ui(app):
     return frame
 
 
+def _install_watermark_header_footer_ui(app):
+    if getattr(app, "_fx_wm_header_footer_ui_ready", False):
+        return getattr(app, "_fx_wm_header_footer_frame", None)
+    text_widget = getattr(app, "wm_text", None)
+    parent = getattr(text_widget, "master", None)
+    if text_widget is None or parent is None:
+        return None
+
+    if getattr(app, "wm_header_text_var", None) is None:
+        app.wm_header_text_var = tkinter.StringVar(value="")
+    if getattr(app, "wm_footer_text_var", None) is None:
+        app.wm_footer_text_var = tkinter.StringVar(value="")
+
+    frame = customtkinter.CTkFrame(parent, fg_color="transparent", height=38)
+    frame._fx_wm_header_footer_controls = True
+    frame.pack_propagate(False)
+    for column in (0, 1):
+        frame.grid_columnconfigure(column, weight=1, uniform="watermark-header-footer")
+
+    def make_field(column, label, variable, entry_name):
+        group = customtkinter.CTkFrame(frame, fg_color="transparent", height=34)
+        group.grid(row=0, column=column, sticky="ew", padx=(0, 10) if column == 0 else (10, 0))
+        group.grid_columnconfigure(1, weight=1)
+        customtkinter.CTkLabel(
+            group,
+            text=label,
+            width=42,
+            anchor="w",
+            font=customtkinter.CTkFont(size=11),
+            text_color=globals().get("COLOR_TEXT_SOFT", "#B2C0C8"),
+        ).grid(row=0, column=0, sticky="w", padx=(0, 6))
+        entry = customtkinter.CTkEntry(
+            group,
+            textvariable=variable,
+            height=30,
+            placeholder_text="留空则不添加",
+            font=customtkinter.CTkFont(size=12),
+        )
+        entry.grid(row=0, column=1, sticky="ew")
+        setattr(app, entry_name, entry)
+        try:
+            variable.trace_add("write", lambda *_args, target=app: _schedule_watermark_last_settings_persistence(target))
+        except Exception:
+            pass
+
+    make_field(0, "页眉", app.wm_header_text_var, "wm_header_text_entry")
+    make_field(1, "页脚", app.wm_footer_text_var, "wm_footer_text_entry")
+    try:
+        frame.pack(before=text_widget, fill="x", padx=24, pady=(0, 6))
+    except Exception:
+        frame.pack(fill="x", padx=24, pady=(0, 6))
+    app._fx_wm_header_footer_frame = frame
+    app._fx_wm_header_footer_ui_ready = True
+    _tighten_watermark_tab_layout(app, getattr(app, "tab_wm", None))
+    return frame
+
+
+def _patch_watermark_header_footer_ui():
+    try:
+        original_init_watermark_ui = FengxiToolboxApp.init_watermark_ui
+    except Exception as exc:
+        _debug(f"watermark_header_footer:missing:{exc}")
+        return
+    if getattr(original_init_watermark_ui, "__fx_wm_header_footer_patch__", False):
+        return
+
+    def patched_init_watermark_ui(self):
+        original_init_watermark_ui(self)
+        try:
+            _install_watermark_header_footer_ui(self)
+        except Exception as exc:
+            _debug(f"watermark_header_footer:init_error:{exc}")
+
+    patched_init_watermark_ui.__fx_wm_header_footer_patch__ = True
+    FengxiToolboxApp.init_watermark_ui = patched_init_watermark_ui
+
+
+_patch_watermark_header_footer_ui()
+
+
 def _patch_watermark_copy_guard_ui():
     try:
         original_init_watermark_ui = FengxiToolboxApp.init_watermark_ui
@@ -13713,6 +13832,8 @@ def _get_watermark_settings(app):
     font_size = _safe_float(_safe_named_widget_get(app, "slider_size", _safe_var_get(app, "wm_size", 60)), 60.0)
     opacity = _safe_float(_safe_named_widget_get(app, "slider_opacity", _safe_var_get(app, "wm_opacity", 0.08)), 0.08)
     angle = _safe_float(_safe_named_widget_get(app, "slider_angle", _safe_var_get(app, "wm_angle", 45)), 45.0)
+    header_text = str(_safe_var_get(app, "wm_header_text_var", "") or "").strip()
+    footer_text = str(_safe_var_get(app, "wm_footer_text_var", "") or "").strip()
     page_range = _watermark_core_normalize_page_range(_safe_var_get(app, "wm_range_var", "all"))
     overwrite_mode = str(_safe_var_get(app, "wm_overwrite_var", "smart") or "smart").strip().lower()
     color = _get_watermark_color(app)
@@ -13730,6 +13851,8 @@ def _get_watermark_settings(app):
             insert_page_signature = {}
     return {
         "text": text,
+        "header_text": header_text,
+        "footer_text": footer_text,
         "font_name": font_name,
         "english_font_name": english_font_name,
         "font_size": font_size,
@@ -14011,6 +14134,8 @@ def _watermark_render_pdf(src, dst, settings):
         insert_page_position=_normalize_watermark_insert_page_position(settings.get("insert_page_position")),
         edit_password=settings.get("edit_password") if settings.get("edit_password_enabled") else None,
         complex_mode=settings.get("complex_mode", False),
+        header_text=settings.get("header_text", ""),
+        footer_text=settings.get("footer_text", ""),
     )
     return status
 
@@ -14057,6 +14182,8 @@ def _watermark_render_word(
         edit_password=settings.get("edit_password") if settings.get("edit_password_enabled") else None,
         legacy_doc_read_only=(batch_word_task or Path(src).suffix.lower() == ".doc"),
         legacy_doc_recovery_mode=legacy_doc_recovery_mode,
+        header_text=settings.get("header_text", ""),
+        footer_text=settings.get("footer_text", ""),
     )
     return status
 
@@ -15769,6 +15896,8 @@ def _capture_preset_settings(app, category=None):
                 "wm_insert_page_enabled_var": bool(_safe_var_get(app, "wm_insert_page_enabled_var", False)),
                 "wm_insert_page_position_var": _safe_var_get(app, "wm_insert_page_position_var", "结尾"),
                 "wm_insert_page_path_var": _safe_var_get(app, "wm_insert_page_path_var", ""),
+                "wm_header_text_var": _safe_var_get(app, "wm_header_text_var", ""),
+                "wm_footer_text_var": _safe_var_get(app, "wm_footer_text_var", ""),
                 "wm_word_fallback_pdf_var": bool(_safe_var_get(app, "wm_word_fallback_pdf_var", False)),
                 "slider_size": _safe_named_widget_get(app, "slider_size", 60),
                 "slider_opacity": _safe_named_widget_get(app, "slider_opacity", 0.08),
@@ -15921,6 +16050,8 @@ def _apply_preset_settings(app, preset, switch_task=True):
             "wm_copy_guard_strength_var",
             "wm_insert_page_position_var",
             "wm_insert_page_path_var",
+            "wm_header_text_var",
+            "wm_footer_text_var",
             "wm_edit_password_var",
         ):
             if name in settings:
@@ -16182,6 +16313,8 @@ def _install_watermark_last_settings_memory(app):
         "wm_word_fallback_pdf_var",
         "wm_insert_page_position_var",
         "wm_insert_page_path_var",
+        "wm_header_text_var",
+        "wm_footer_text_var",
         "output_strategy_var",
     )
     trace_ids = []

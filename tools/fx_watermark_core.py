@@ -447,6 +447,96 @@ def _create_adaptive_watermark_packet(watermark_spec, page_size, page_rotation=0
     )
 
 
+def _create_header_footer_packet(header_text, footer_text, page_size, font_name, english_font_name, font_path_resolver=None):
+    packet = io.BytesIO()
+    width, height = (max(1.0, float(value)) for value in page_size)
+    pdf = canvas.Canvas(packet, pagesize=(width, height))
+    regular_font = _resolve_reportlab_font(font_name, font_path_resolver=font_path_resolver)
+    if regular_font == "Helvetica" and _text_requires_cjk_font(f"{header_text}\n{footer_text}"):
+        regular_font = _resolve_reportlab_cjk_fallback()
+    english_font = _resolve_reportlab_font(english_font_name or "Helvetica", font_path_resolver=font_path_resolver)
+    for content, y_position in ((header_text, height - 22.0), (footer_text, 14.0)):
+        lines = [line.strip() for line in str(content or "").splitlines()[:2] if line.strip()]
+        for line_index, line in enumerate(lines):
+            runs = _split_text_by_script(line)
+            font_size = 9.0
+            total_width = sum(
+                pdfmetrics.stringWidth(run, regular_font if is_cjk else english_font, font_size)
+                for is_cjk, run in runs
+            )
+            x_position = max(12.0, (width - total_width) / 2.0)
+            pdf.setFillColorRGB(0.2, 0.2, 0.2)
+            for is_cjk, run in runs:
+                run_font = regular_font if is_cjk else english_font
+                pdf.setFont(run_font, font_size)
+                pdf.drawString(x_position, y_position - line_index * 11.0, run)
+                x_position += pdfmetrics.stringWidth(run, run_font, font_size)
+    pdf.save()
+    packet.seek(0)
+    return packet
+
+
+def _add_header_footer_to_pikepdf(pdf, pikepdf, spec, font_path_resolver=None):
+    header_text = str(spec.get("header_text", "") or "").strip()
+    footer_text = str(spec.get("footer_text", "") or "").strip()
+    if not header_text and not footer_text:
+        return []
+    overlays = []
+    cache = {}
+    for page in pdf.pages:
+        width, height, rotation = _page_geometry(page)
+        key = (round(width, 3), round(height, 3), rotation)
+        overlay = cache.get(key)
+        if overlay is None:
+            packet = _create_header_footer_packet(
+                header_text,
+                footer_text,
+                (width, height),
+                spec.get("font_name", ""),
+                spec.get("english_font_name", ""),
+                font_path_resolver,
+            )
+            overlay = pikepdf.Pdf.open(packet)
+            overlays.append(overlay)
+            cache[key] = overlay
+        page.add_overlay(overlay.pages[0], push_stack=True, shrink=False, expand=False)
+    return overlays
+
+
+def _add_word_header_footer(doc, header_text="", footer_text=""):
+    added = 0
+    try:
+        sections = doc.Sections
+        section_count = int(sections.Count)
+    except Exception:
+        return 0
+    for section_index in range(1, section_count + 1):
+        try:
+            section = _call_collection_item(sections, section_index)
+        except Exception:
+            continue
+        for collection_name, content in (("Headers", header_text), ("Footers", footer_text)):
+            content = str(content or "").strip()
+            if not content:
+                continue
+            try:
+                collection = getattr(section, collection_name)
+                primary = _call_collection_item(collection, 1)
+                text_range = primary.Range
+                current = str(text_range.Text or "")
+                if content in current:
+                    continue
+                text_range.InsertBefore(content + "\n")
+                try:
+                    text_range.ParagraphFormat.Alignment = 1
+                except Exception:
+                    pass
+                added += 1
+            except Exception:
+                continue
+    return added
+
+
 def _copy_guard_text_instruction_blocks(pikepdf, font_name, line, y_position):
     """Return one invisible text block that stays outside normal line selection."""
 
@@ -658,6 +748,7 @@ def _add_watermark_and_copy_guard_to_pdf(
     watermark_spec=None,
     font_path_resolver=None,
     watermark_text="",
+    header_footer_spec=None,
     **finish_options,
 ):
     """Apply the visible overlay and copy guard in one pikepdf write."""
@@ -700,6 +791,10 @@ def _add_watermark_and_copy_guard_to_pdf(
                         if overlay_page is not None:
                             page.add_overlay(overlay_page, push_stack=True, shrink=False, expand=False)
 
+            header_footer_overlays = _add_header_footer_to_pikepdf(
+                pdf, pikepdf, header_footer_spec or {}, font_path_resolver
+            )
+
             _inject_copy_guard_into_pikepdf(
                 pdf,
                 pikepdf,
@@ -710,6 +805,10 @@ def _add_watermark_and_copy_guard_to_pdf(
             pdf.docinfo[pikepdf.Name("/Keywords")] = WATERMARK_MARKER
             pdf.docinfo[pikepdf.Name("/Creator")] = WATERMARK_CREATOR
             pdf.docinfo[pikepdf.Name(COPY_GUARD_METADATA_KEY)] = COPY_GUARD_METADATA_VALUE
+            if str((header_footer_spec or {}).get("header_text", "") or "").strip():
+                pdf.docinfo[pikepdf.Name("/FXWatermarkHeader")] = str(header_footer_spec["header_text"])
+            if str((header_footer_spec or {}).get("footer_text", "") or "").strip():
+                pdf.docinfo[pikepdf.Name("/FXWatermarkFooter")] = str(header_footer_spec["footer_text"])
             save_options = finish_pikepdf(pdf, **finish_options)
             save_pikepdf_output(pdf, dst_path, save_options)
         return "SUCCESS"
@@ -724,6 +823,11 @@ def _add_watermark_and_copy_guard_to_pdf(
         if watermark_pdf is not None:
             try:
                 watermark_pdf.close()
+            except Exception:
+                pass
+        for overlay in locals().get("header_footer_overlays", []):
+            try:
+                overlay.close()
             except Exception:
                 pass
 
@@ -916,6 +1020,8 @@ def _render_complex_pdf(src_path, dst_path, spec, page_range, apply_visible,
                         flattened = pikepdf.open(io.BytesIO(flat_doc.tobytes()))
                 pdf.pages[fused_index] = flattened.pages[0]
 
+            overlays.extend(_add_header_footer_to_pikepdf(pdf, pikepdf, spec, font_path_resolver))
+
             if apply_copy_guard:
                 _inject_copy_guard_into_pikepdf(pdf, pikepdf, strength, token,
                                                spec.get("content", ""))
@@ -936,6 +1042,10 @@ def _render_complex_pdf(src_path, dst_path, spec, page_range, apply_visible,
             if apply_visible:
                 pdf.docinfo[pikepdf.Name("/Keywords")] = WATERMARK_MARKER
                 pdf.docinfo[pikepdf.Name("/Creator")] = WATERMARK_CREATOR
+            if str(spec.get("header_text", "") or "").strip():
+                pdf.docinfo[pikepdf.Name("/FXWatermarkHeader")] = str(spec["header_text"])
+            if str(spec.get("footer_text", "") or "").strip():
+                pdf.docinfo[pikepdf.Name("/FXWatermarkFooter")] = str(spec["footer_text"])
             save_pikepdf_output(pdf, dst_path, finish_pikepdf(pdf, **finish_options))
         return "SUCCESS"
     except Exception as exc:
@@ -963,6 +1073,10 @@ def add_watermark_to_pdf(
     insert_page_position="end",
     edit_password=None,
     complex_mode=False,
+    header_text="",
+    footer_text="",
+    font_name="",
+    english_font_name="",
 ):
     """Apply the watermark packet to a PDF and return a runtime-compatible status."""
 
@@ -976,7 +1090,8 @@ def add_watermark_to_pdf(
             return f"ERROR:source not found: {src_path}"
 
         reader = None
-        preflight_state = _fast_copy_guard_preflight(src_path, check_text) if copy_guard else None
+        requested_header_footer = bool(str(header_text or "").strip() or str(footer_text or "").strip())
+        preflight_state = _fast_copy_guard_preflight(src_path, check_text) if copy_guard and not requested_header_footer else None
         if preflight_state is not None:
             visible_watermark_exists, copy_guard_exists = preflight_state
         else:
@@ -991,7 +1106,14 @@ def add_watermark_to_pdf(
             copy_guard_exists = _metadata_has_copy_guard(reader.metadata)
         apply_visible_watermark = bool(force_mode or not visible_watermark_exists)
         apply_copy_guard = bool(copy_guard and (force_mode or not copy_guard_exists))
-        if not apply_visible_watermark and not apply_copy_guard:
+        header_text = str(header_text or "").strip()
+        footer_text = str(footer_text or "").strip()
+        existing_metadata = reader.metadata if reader is not None else {}
+        apply_header_footer = bool(
+            (header_text and str((existing_metadata or {}).get("/FXWatermarkHeader", "") or "") != header_text)
+            or (footer_text and str((existing_metadata or {}).get("/FXWatermarkFooter", "") or "") != footer_text)
+        )
+        if not apply_visible_watermark and not apply_copy_guard and not apply_header_footer:
             if copy_guard and copy_guard_exists:
                 return "SKIP:already watermarked and copy guard exists"
             if visible_watermark_exists:
@@ -1016,8 +1138,15 @@ def add_watermark_to_pdf(
 
         if complex_mode:
             complex_source = Path(repair_path) if repair_path is not None else src_path
+            complex_spec = dict(watermark_spec or {})
+            complex_spec.update(
+                header_text=header_text,
+                footer_text=footer_text,
+                font_name=font_name or complex_spec.get("font_name", ""),
+                english_font_name=english_font_name or complex_spec.get("english_font_name", ""),
+            )
             status = _render_complex_pdf(
-                complex_source, output_path, dict(watermark_spec or {}), page_range,
+                complex_source, output_path, complex_spec, page_range,
                 apply_visible_watermark, apply_copy_guard, copy_guard_strength,
                 copy_guard_token, font_path_resolver, **finish_options,
             )
@@ -1038,6 +1167,12 @@ def add_watermark_to_pdf(
                 watermark_spec=watermark_spec,
                 font_path_resolver=font_path_resolver,
                 watermark_text=check_text or "",
+                header_footer_spec={
+                    "header_text": header_text if apply_header_footer else "",
+                    "footer_text": footer_text if apply_header_footer else "",
+                    "font_name": font_name,
+                    "english_font_name": english_font_name,
+                },
                 **finish_options,
             )
             if one_pass_status == "SUCCESS":
@@ -1063,7 +1198,24 @@ def add_watermark_to_pdf(
         writer = PdfWriter()
         target_pages = _select_watermark_page_indexes(len(reader.pages), page_range)
         adaptive_watermark_pages = {}
+        header_footer_pages = {}
         for index, page in enumerate(reader.pages):
+            if apply_header_footer:
+                width, height, rotation = _page_geometry(page)
+                cache_key = (round(width, 3), round(height, 3), rotation)
+                cached = header_footer_pages.get(cache_key)
+                if cached is None:
+                    packet = _create_header_footer_packet(
+                        header_text, footer_text, (width, height), font_name,
+                        english_font_name, font_path_resolver,
+                    )
+                    header_reader = PdfReader(packet)
+                    cached = (header_reader.pages[0], header_reader, packet)
+                    header_footer_pages[cache_key] = cached
+                try:
+                    page.merge_page(cached[0])
+                except AttributeError:
+                    page.mergePage(cached[0])
             if apply_visible_watermark and index in target_pages:
                 overlay_page = watermark_page
                 if adaptive_page_size and watermark_spec:
@@ -1087,7 +1239,13 @@ def add_watermark_to_pdf(
                 except AttributeError:
                     page.mergePage(overlay_page)
             writer.add_page(page)
-        writer.add_metadata(_writer_metadata(reader, copy_guard=copy_guard_exists or apply_copy_guard))
+        output_metadata = _writer_metadata(reader, copy_guard=copy_guard_exists or apply_copy_guard)
+        if apply_header_footer:
+            if header_text:
+                output_metadata["/FXWatermarkHeader"] = header_text
+            if footer_text:
+                output_metadata["/FXWatermarkFooter"] = footer_text
+        writer.add_metadata(output_metadata)
 
         writer_output_path = output_path
         if apply_copy_guard:
@@ -1909,6 +2067,8 @@ def add_watermark_to_word(
     edit_password=None,
     legacy_doc_read_only=False,
     legacy_doc_recovery_mode="auto",
+    header_text="",
+    footer_text="",
 ):
     """Apply a header watermark and optional hidden copy guard to a Word document."""
 
@@ -1954,7 +2114,12 @@ def add_watermark_to_word(
             copy_guard_exists = _word_has_copy_guard(doc)
             apply_visible_watermark = bool(force_mode or not visible_watermark_exists)
             apply_copy_guard = bool(copy_guard and (force_mode or not copy_guard_exists))
-            if not apply_visible_watermark and not apply_copy_guard:
+            header_footer_added = _add_word_header_footer(
+                doc,
+                header_text=header_text,
+                footer_text=footer_text,
+            )
+            if not apply_visible_watermark and not apply_copy_guard and not header_footer_added:
                 if copy_guard and copy_guard_exists:
                     return "SKIP:already watermarked and copy guard exists"
                 return "SKIP:already watermarked"
